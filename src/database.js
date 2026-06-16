@@ -68,6 +68,11 @@ function initializeDatabase() {
     );
   `);
 
+  // 新增 ECPay 欄位（舊資料庫遷移）
+  try {
+    db.exec('ALTER TABLE orders ADD COLUMN ecpay_merchant_trade_no TEXT');
+  } catch (_) { /* 欄位已存在則略過 */ }
+
   // Seed data
   seedAdminUser();
   seedProducts();
