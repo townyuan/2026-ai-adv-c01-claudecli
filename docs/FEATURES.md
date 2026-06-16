@@ -12,7 +12,7 @@
 | 後台訂單管理（Admin Orders） | ✅ 完成 | 2 |
 | 前台頁面（EJS） | ✅ 完成 | 7 頁 |
 | 後台頁面（EJS） | ✅ 完成 | 2 頁 |
-| 真實金流串接（ECPay） | ⏳ 待開發 | — |
+| 真實金流串接（ECPay AIO） | ✅ 完成 | 3 |
 | 購物車登入合併 | ⏳ 待開發 | — |
 
 ---
@@ -318,9 +318,10 @@
 
 ---
 
-### PATCH /api/orders/:id/pay — 模擬付款
+### PATCH /api/orders/:id/pay — 模擬付款（已由 ECPay 取代）
 
 **行為描述**：
+- 此端點為早期模擬用途，前台已改為 ECPay 真實金流，端點仍保留供測試使用
 - 只允許對自己的 `pending` 訂單執行
 - `action: 'success'` → 狀態更新為 `paid`
 - `action: 'fail'` → 狀態更新為 `failed`
@@ -335,6 +336,103 @@
 | 400 | VALIDATION_ERROR | action 不是 success 或 fail |
 | 400 | INVALID_STATUS | 訂單狀態不是 pending |
 | 404 | NOT_FOUND | 訂單不存在或屬於他人 |
+
+---
+
+## 9. ECPay 真實金流串接
+
+> 採用 ECPay AIO（全方位金流）信用卡付款方案。
+>
+> **本地端限制**：專案運行於 localhost，ECPay 的 ReturnURL（Server-to-Server Notify）無法到達本機。付款驗證改由 `/ecpay/result` 收到瀏覽器 redirect 後，主動呼叫 ECPay `QueryTradeInfo` API 查詢交易狀態。
+
+### POST /api/orders/:id/ecpay/checkout — 產生 ECPay 付款參數
+
+**行為描述**：
+- 需 JWT 認證，且訂單必須屬於當前用戶、狀態為 `pending`
+- 生成 `ecpay_merchant_trade_no`（格式：`EC` + Unix timestamp 毫秒，最長 20 字元），寫入 `orders.ecpay_merchant_trade_no`
+- 從 `order_items` 組合 `ItemName`（多項以 `#` 分隔，超過 200 字元則截斷）
+- 使用 SHA256 計算 `CheckMacValue`（依 ECPay URL Encode 規則：`encodeURIComponent` → `%20→+` → `~→%7e` → `'→%27` → 全部小寫 → `.NET 7 個字元還原`）
+- 回傳 JSON 供前端動態建立 form 並 submit，**不直接輸出 HTML**（避免 CSP 問題）
+
+**成功回應**（200）：
+
+```json
+{
+  "data": {
+    "checkoutUrl": "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5",
+    "params": {
+      "MerchantID": "3002607",
+      "MerchantTradeNo": "EC1750000000000",
+      "MerchantTradeDate": "2026/06/16 12:00:00",
+      "PaymentType": "aio",
+      "TotalAmount": 1680,
+      "TradeDesc": "花卉電商結帳",
+      "ItemName": "粉色玫瑰花束 x1",
+      "ReturnURL": "http://localhost:3000/ecpay/return",
+      "OrderResultURL": "http://localhost:3000/ecpay/result",
+      "ClientBackURL": "http://localhost:3000/orders/<id>?payment=cancel",
+      "ChoosePayment": "Credit",
+      "EncryptType": 1,
+      "CheckMacValue": "..."
+    }
+  },
+  "error": null,
+  "message": "成功"
+}
+```
+
+**錯誤碼**：
+
+| HTTP | error | 情境 |
+|------|-------|------|
+| 401 | UNAUTHORIZED | 無 JWT 或 token 無效 |
+| 400 | INVALID_STATUS | 訂單狀態不是 pending |
+| 404 | NOT_FOUND | 訂單不存在或屬於他人 |
+
+---
+
+### POST /ecpay/result — OrderResultURL（付款結果接收）
+
+**行為描述**：
+- 公開端點，由 ECPay 付款完成後將**使用者瀏覽器** redirect（Form POST）至此
+- 從 `req.body.MerchantTradeNo` 反查 `orders.ecpay_merchant_trade_no` 取得訂單
+- 主動呼叫 ECPay `QueryTradeInfo/V5` API 查詢 `TradeStatus`（而非信任 redirect 帶來的參數）
+  - `TradeStatus === '1'` → 訂單更新為 `paid`，redirect 到 `/orders/:id?payment=success`
+  - 其他 → 訂單更新為 `failed`，redirect 到 `/orders/:id?payment=failed`
+- 若 QueryTradeInfo 呼叫失敗（網路問題），同樣標記 `failed` 並 redirect
+
+> **安全設計**：以主動查詢取代信任 redirect 參數，防止惡意偽造付款結果。
+
+---
+
+### POST /ecpay/return — ReturnURL（Server-to-Server placeholder）
+
+**行為描述**：
+- 公開端點，為 ECPay Server-to-Server 通知的接收點
+- 在 localhost 環境 ECPay 無法實際呼叫到此端點（靜默失敗後重試最多 4 次/天）
+- 收到請求後以 timing-safe 方式驗證 `CheckMacValue`（SHA256）
+- 若驗證通過且 `RtnCode === '1'`，將對應訂單更新為 `paid`
+- **一律回應純文字 `1|OK`**（HTTP 200），格式錯誤會導致 ECPay 重試
+
+---
+
+### 前台付款流程（order-detail.js）
+
+訂單詳情頁的「前往 ECPay 付款」按鈕觸發 `payWithEcpay()`：
+
+1. 呼叫 `POST /api/orders/:id/ecpay/checkout`（帶 JWT）
+2. 從回應的 `data.params` 動態建立隱藏 `<form>`，`action` 設為 `data.checkoutUrl`
+3. `form.submit()` → 瀏覽器跳轉至 ECPay 付款頁
+4. 使用者付款完成 → 瀏覽器 redirect 至 `/ecpay/result` → 更新訂單狀態 → 顯示結果訊息
+
+**測試資訊（staging 環境）**：
+
+| 欄位 | 值 |
+|------|---|
+| 信用卡號 | `4311-9522-2222-2222` |
+| 有效期限 | 任意未來日期 |
+| CVV | 任意 3 碼 |
+| 3DS 驗證碼 | `1234` |
 
 ---
 
@@ -446,12 +544,6 @@
 ---
 
 ## 待開發功能
-
-### ECPay 真實金流串接
-
-- `.env` 已設定 `ECPAY_MERCHANT_ID`、`ECPAY_HASH_KEY`、`ECPAY_HASH_IV`、`ECPAY_ENV=staging`
-- 需建立 ECPay 付款表單產生端點，以及接收 ECPay 回呼通知端點
-- 參考 ECPay SDK：`@ecpay/payment`
 
 ### 登入後訪客購物車合併
 

@@ -17,11 +17,13 @@
 │   │   ├── adminMiddleware.js    # 驗證 req.user.role === 'admin'
 │   │   ├── sessionMiddleware.js  # 讀取 X-Session-Id header，注入 req.sessionId
 │   │   └── errorHandler.js      # 全域錯誤處理（Express 4-arg handler）
+│   ├── ecpay.js              # ECPay 工具函式（CheckMacValue、QueryTradeInfo、日期格式化）
 │   └── routes/
 │       ├── authRoutes.js         # POST /register, POST /login, GET /profile
 │       ├── productRoutes.js      # GET /products, GET /products/:id（公開）
 │       ├── cartRoutes.js         # GET/POST/PATCH/DELETE /cart（雙模式認證）
 │       ├── orderRoutes.js        # CRUD /orders（JWT 限定）
+│       ├── ecpayRoutes.js        # POST /api/orders/:id/ecpay/checkout、POST /ecpay/result、POST /ecpay/return
 │       ├── adminProductRoutes.js # GET/POST/PUT/DELETE /admin/products（admin）
 │       ├── adminOrderRoutes.js   # GET /admin/orders（admin）
 │       └── pageRoutes.js         # EJS 頁面路由（前台 + 後台）
@@ -97,6 +99,7 @@ server.js
        ├─ app.use('/api/products', ...)
        ├─ app.use('/api/cart', ...)
        ├─ app.use('/api/orders', ...)
+       ├─ app.use('/', ecpayRoutes)         ← ECPay checkout API + OrderResultURL + ReturnURL
        ├─ app.use('/', pageRoutes)
        ├─ 404 handler（API 回 JSON；頁面渲染 404.ejs）
        └─ errorHandler（全域 Express error handler）
@@ -120,7 +123,10 @@ server.js
 | `POST /api/orders` | orderRoutes.js | JWT | 從購物車建立訂單 |
 | `GET /api/orders` | orderRoutes.js | JWT | 我的訂單列表 |
 | `GET /api/orders/:id` | orderRoutes.js | JWT | 訂單詳情 |
-| `PATCH /api/orders/:id/pay` | orderRoutes.js | JWT | 模擬付款 |
+| `PATCH /api/orders/:id/pay` | orderRoutes.js | JWT | 模擬付款（保留供測試，前台已改用 ECPay） |
+| `POST /api/orders/:id/ecpay/checkout` | ecpayRoutes.js | JWT | 產生 ECPay AIO 付款參數 |
+| `POST /ecpay/result` | ecpayRoutes.js | 無（OrderResultURL） | 接收 ECPay 瀏覽器 redirect，主動查詢並更新狀態 |
+| `POST /ecpay/return` | ecpayRoutes.js | 無（ReturnURL） | 接收 ECPay Server-to-Server 通知（localhost 無法收到） |
 | `GET /api/admin/products` | adminProductRoutes.js | JWT + admin | 後台商品列表 |
 | `POST /api/admin/products` | adminProductRoutes.js | JWT + admin | 新增商品 |
 | `PUT /api/admin/products/:id` | adminProductRoutes.js | JWT + admin | 編輯商品 |
@@ -232,6 +238,7 @@ server.js
 | recipient_address | TEXT | NOT NULL | 收件地址 |
 | total_amount | INTEGER | NOT NULL | 訂單總金額 |
 | status | TEXT | NOT NULL, DEFAULT 'pending', CHECK IN ('pending','paid','failed') | 付款狀態 |
+| ecpay_merchant_trade_no | TEXT | — | ECPay 交易編號（格式 `EC` + Unix ms，最長 20 字元），付款前寫入 |
 | created_at | TEXT | NOT NULL, DEFAULT datetime('now') | 建立時間 |
 
 ### order_items
@@ -261,13 +268,55 @@ server.js
 
 任一步驟失敗，整個 transaction rollback，庫存不會被扣除。
 
-## 付款流程（模擬）
+## 付款流程（ECPay AIO）
 
-目前 `PATCH /api/orders/:id/pay` 為模擬付款端點：
+訂單建立後，前台透過以下流程完成真實付款：
 
-- 接受 `{ action: 'success' | 'fail' }`
-- 只能對 `status === 'pending'` 的訂單操作
-- `success` → 狀態更新為 `paid`
-- `fail` → 狀態更新為 `failed`
+```
+[前台] 點擊「前往 ECPay 付款」
+  → POST /api/orders/:id/ecpay/checkout（帶 JWT）
+      ├─ 生成 ecpay_merchant_trade_no 並寫入 DB
+      └─ 回傳 { checkoutUrl, params（含 CheckMacValue）}
 
-`.env` 中的 ECPay 相關設定（`ECPAY_MERCHANT_ID`、`ECPAY_HASH_KEY`、`ECPAY_HASH_IV`）為預留給真實金流串接，目前未接入路由。
+[前台] 動態建立 <form>，submit 至 checkoutUrl
+  → 瀏覽器跳轉至 ECPay 付款頁（payment-stage.ecpay.com.tw）
+
+[使用者] 在 ECPay 頁面完成信用卡付款
+
+[ECPay] 嘗試呼叫 ReturnURL（Server-to-Server）
+  → POST /ecpay/return（localhost 無法接收，靜默失敗）
+
+[ECPay] 將使用者瀏覽器 redirect 至 OrderResultURL
+  → POST /ecpay/result（Form POST）
+      ├─ 查詢 orders.ecpay_merchant_trade_no 取得訂單
+      ├─ 呼叫 ECPay QueryTradeInfo/V5 API 主動驗證 TradeStatus
+      │   ├─ TradeStatus === '1' → UPDATE orders SET status = 'paid'
+      │   └─ 其他 → UPDATE orders SET status = 'failed'
+      └─ redirect 到 /orders/:id?payment=success|failed
+```
+
+**關鍵設計**：以主動查詢（`QueryTradeInfo`）取代信任 redirect 帶來的參數，防止惡意偽造付款結果。即使 Server-to-Server ReturnURL 在 localhost 收不到，付款驗證流程仍可完整運作。
+
+### ECPay 工具函式（src/ecpay.js）
+
+| 函式 | 說明 |
+|------|------|
+| `ecpayUrlEncode(source)` | ECPay 專用 URL Encode（`encodeURIComponent` → `%20→+` → `~→%7e` → `'→%27` → 全部小寫 → 7 個 .NET 字元還原） |
+| `generateCheckMacValue(params)` | SHA256 計算 CheckMacValue，Key 不區分大小寫排序後組合再 URL Encode |
+| `verifyCheckMacValue(params)` | timing-safe 比較（`crypto.timingSafeEqual`），防止 timing attack |
+| `getMerchantTradeDate()` | 以 UTC+8 格式化 `yyyy/MM/dd HH:mm:ss`，符合 ECPay `MerchantTradeDate` 要求 |
+| `queryTradeInfo(merchantTradeNo)` | 呼叫 ECPay QueryTradeInfo/V5，回傳 URL-decoded 物件（含 `TradeStatus`） |
+
+### 環境變數
+
+| 變數 | 說明 |
+|------|------|
+| `ECPAY_MERCHANT_ID` | 特店編號（staging: 3002607） |
+| `ECPAY_HASH_KEY` | 加密用 HashKey |
+| `ECPAY_HASH_IV` | 加密用 HashIV |
+| `ECPAY_ENV` | `staging`（測試）或 `production`（正式），決定 API 端點 domain |
+| `SERVER_BASE` | 本機基底 URL（預設 `http://localhost:3000`），用於 ReturnURL / OrderResultURL 組合 |
+
+### 模擬付款端點（保留）
+
+`PATCH /api/orders/:id/pay` 仍存在於 `orderRoutes.js`，可直接指定 `success` 或 `fail` 更新狀態，供自動化測試（Vitest）使用，前台不再呼叫。
