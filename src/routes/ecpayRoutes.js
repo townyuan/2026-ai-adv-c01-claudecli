@@ -12,7 +12,8 @@ const {
 
 const router = express.Router();
 
-const SERVER_BASE = process.env.SERVER_BASE || 'http://localhost:3000';
+const PORT = process.env.PORT || 3001;
+const SERVER_BASE = process.env.SERVER_BASE || `http://localhost:${PORT}`;
 
 // 產生 ECPay AIO 表單參數，回傳 JSON 供前端動態建立 form 並 submit
 router.post('/api/orders/:id/ecpay/checkout', authMiddleware, (req, res) => {
